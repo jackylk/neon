@@ -399,7 +399,7 @@ pub(crate) async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin + Send>(
         };
         let admission = tokio::select! { biased;
             _=client.wait_for_admission_disconnect()=>return Ok(None),
-            result=shared.admit(&context)=>result,
+            result=shared.admit(&context,authenticated.security_endpoint())=>result,
         };
         match admission {
             Ok(lease) => Some(lease),

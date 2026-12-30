@@ -65,6 +65,8 @@ impl Policy {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SecurityContext {
+    #[serde(default)]
+    work_account: bool,
     pub tenant_id: String,
     pub database_id: String,
     pub tenant: Policy,
@@ -283,12 +285,28 @@ impl SharedSecurity {
         Ok(SessionLease {
             shared: self.clone(),
             member: member.to_owned(),
+            work: None,
             epoch: reply.epoch,
             scopes,
             deadline,
         })
     }
     pub(crate) async fn admit(
+        self: &Arc<Self>,
+        c: &SecurityContext,
+        endpoint: &str,
+    ) -> Result<SessionLease, SecurityError> {
+        let mut lease = self.admit_scoped(c).await?;
+        if c.work_account {
+            lease.work = Some((endpoint.to_owned(), c.tenant_id.clone(), c.database_id.clone()));
+            // A queued client may have lost its membership while waiting for a slot.
+            tokio::time::timeout_at(lease.deadline, lease.check_account()).await
+                .map_err(|_| SecurityError::LeaseLost)??;
+        }
+        Ok(lease)
+    }
+
+    async fn admit_scoped(
         self: &Arc<Self>,
         c: &SecurityContext,
     ) -> Result<SessionLease, SecurityError> {
@@ -343,6 +361,7 @@ impl SharedSecurity {
 }
 
 pub(crate) struct SessionLease {
+    work: Option<(String, String, String)>,
     shared: Arc<SharedSecurity>,
     member: String,
     epoch: String,
@@ -350,6 +369,16 @@ pub(crate) struct SessionLease {
     deadline: Instant,
 }
 impl SessionLease {
+    async fn check_account(&self) -> Result<(), SecurityError> {
+        if let Some((endpoint, tenant, database)) = &self.work {
+            let current = self.shared.context(endpoint).await?;
+            if !current.work_account || current.tenant_id != *tenant || current.database_id != *database {
+                return Err(SecurityError::LeaseLost);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn protect<F: Future>(
         &mut self,
         future: F,
@@ -366,6 +395,8 @@ impl SessionLease {
                 },
                 result=&mut future=>return Ok(result),
                 _=ticks.tick()=>{
+                    tokio::time::timeout_at(self.deadline, self.check_account()).await
+                        .map_err(|_| SecurityError::LeaseLost)??;
                     let start=Instant::now();
                     let result=tokio::time::timeout_at(self.deadline,self.shared.command("renew",Some(&self.epoch),&self.member,&self.scopes)).await;
                     match result {
